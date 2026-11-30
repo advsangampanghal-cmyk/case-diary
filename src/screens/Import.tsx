@@ -2,14 +2,14 @@ import { useEffect, useState } from 'react'
 import { db, recordHearing, saveMatter, type Matter } from '../lib/db'
 import { orderSummary, parseOrder, pdfText, type CourtOrder } from '../lib/order'
 import { applyEcourts, type ApplyResult } from '../lib/apply'
-import { cleanCnr, ECOURTS_URL, isCnr, parseEcourtsText, parseFetcherCsv, parseFetcherJson, type EcourtsCase } from '../lib/ecourts'
+import { cleanCnr, ECOURTS_URL, isCnr, parseEcourtsText, parseFetcherCsv, parseFetcherJson, parseMyCases, type EcourtsCase } from '../lib/ecourts'
 import { previewCsv, type CsvPreview } from '../lib/csvImport'
 import { fmt } from '../lib/dates'
 import { copy } from '../lib/share'
 import { useT } from '../lib/prefs'
 import { Field, go, Header, query, toast } from '../ui'
 
-type Tab = 'order' | 'paste' | 'mac' | 'cnrs' | 'csv'
+type Tab = 'order' | 'app' | 'paste' | 'mac' | 'cnrs' | 'csv'
 
 export default function Import() {
   const t = useT()
@@ -37,6 +37,7 @@ export default function Import() {
             {(
               [
                 ['order', 'Court order (PDF)'],
+                ['app', 'eCourts app (My Cases)'],
                 ['paste', 'Paste from eCourts'],
                 ['mac', 'From Mac fetcher'],
                 ['cnrs', 'Add many CNRs'],
@@ -51,6 +52,7 @@ export default function Import() {
         )}
         {tab === 'order' && <OrderTab target={target} />}
         {tab !== 'order' && (target || tab === 'paste') && <PasteTab target={target} onDone={setResults} />}
+        {!target && tab === 'app' && <AppTab onDone={setResults} />}
         {!target && tab === 'mac' && <MacTab onDone={setResults} />}
         {!target && tab === 'cnrs' && <CnrTab />}
         {!target && tab === 'csv' && <CsvTab />}
@@ -64,7 +66,9 @@ function Results({ results }: { results: ApplyResult[] }) {
   if (!results.length) return null
   return (
     <section>
-      <h2>Updated {results.length}</h2>
+      <h2>
+        {results.length} matter{results.length === 1 ? '' : 's'}
+      </h2>
       {results.map(r => (
         <button key={r.matter.id} className="card result" onClick={() => go('/matter/' + r.matter.id)}>
           <div className="matter-title">
@@ -74,7 +78,7 @@ function Results({ results }: { results: ApplyResult[] }) {
             {r.matter.status === 'disposed' ? 'Disposed' : `Next date: ${r.matter.nextDate ? fmt(r.matter.nextDate) : '—'}`}
           </div>
           <ul className="small muted">
-            {(r.changes.length ? r.changes : ['No changes since the last check']).map((c, i) => (
+            {(r.changes.length ? r.changes : [r.created ? 'Added to your diary' : 'No changes since the last check']).map((c, i) => (
               <li key={i}>{c}</li>
             ))}
           </ul>
@@ -172,7 +176,7 @@ function MacTab({ onDone }: { onDone: (r: ApplyResult[]) => void }) {
       try {
         if (f.name.endsWith('.json')) cases.push(parseFetcherJson(JSON.parse(text)))
         else if (f.name.endsWith('.csv')) cases.push(...parseFetcherCsv(text))
-        else cases.push(parseEcourtsText(text))
+        else cases.push(...(parseMyCases(text) || [parseEcourtsText(text)]))
       } catch {
         bad++
       }
@@ -193,6 +197,39 @@ function MacTab({ onDone }: { onDone: (r: ApplyResult[]) => void }) {
       <label className="btn primary file-btn">
         {busy ? 'Reading…' : 'Choose files'}
         <input type="file" multiple accept=".json,.csv,.txt" onChange={e => onFiles(e.target.files)} hidden />
+      </label>
+    </div>
+  )
+}
+
+/** The case list saved from the eCourts Services app (My Cases → export, usually myCases.txt). */
+function AppTab({ onDone }: { onDone: (r: ApplyResult[]) => void }) {
+  const [busy, setBusy] = useState(false)
+  const onFile = async (f?: File) => {
+    if (!f) return
+    setBusy(true)
+    try {
+      const cases = parseMyCases(await f.text())
+      if (!cases) return toast("This doesn't look like the eCourts app's case list.")
+      const out: ApplyResult[] = []
+      for (const c of cases) out.push(await applyEcourts(c))
+      onDone(out)
+      const added = out.filter(r => r.created).length
+      toast(`${added} added, ${out.length - added} updated`)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="form">
+      <p>
+        In the <b>eCourts Services</b> app, export <b>My Cases</b> (it saves a file such as <code>myCases.txt</code>). Choose that file here. Every case is added
+        to your diary with its court, parties and next date. Cases already in the diary are matched by CNR or case number and updated; your own notes, client and
+        fees are kept.
+      </p>
+      <label className="btn primary file-btn">
+        {busy ? 'Reading…' : 'Choose myCases.txt'}
+        <input type="file" accept=".txt,.json,text/plain,application/json" onChange={e => onFile(e.target.files?.[0])} hidden />
       </label>
     </div>
   )

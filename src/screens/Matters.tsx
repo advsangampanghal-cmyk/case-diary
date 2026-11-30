@@ -91,7 +91,9 @@ export default function Matters() {
   }, [scope, filter])
 
   // Searching always shows matching matters; folders only when browsing.
-  const showFolders = client === null && view === 'folders' && !words.length
+  // With no clients filled in yet, one "No client" folder would hide everything, so show the list.
+  const hasClients = scope.some(m => m.client?.trim())
+  const showFolders = client === null && view === 'folders' && !words.length && hasClients
 
   const stats: [Filter, string, string][] = [
     ['all', 'Total', 'total'],
@@ -131,7 +133,7 @@ export default function Matters() {
           ))}
         </div>
         <div className="row between">
-          {client === null ? (
+          {client === null && hasClients ? (
             <div className="seg" role="group" aria-label="View">
               <button className={view === 'folders' ? 'on' : ''} onClick={() => setView('folders')} aria-pressed={view === 'folders'}>
                 Folders
