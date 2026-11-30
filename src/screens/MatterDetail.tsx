@@ -94,6 +94,10 @@ export default function MatterDetail({ id }: { id: string }) {
             <span>⟳</span>
             {t('Update from eCourts')}
           </button>
+          <button className="action" onClick={() => go('/import?tab=order&matter=' + m.id)}>
+            <span>📄</span>
+            Add court order
+          </button>
           <button className="action" onClick={openEcourts}>
             <span>⚖︎</span>
             {t('Open on eCourts')}

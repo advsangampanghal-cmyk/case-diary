@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { db, saveMatter, type Matter } from '../lib/db'
+import { db, recordHearing, saveMatter, type Matter } from '../lib/db'
+import { orderSummary, parseOrder, pdfText, type CourtOrder } from '../lib/order'
 import { applyEcourts, type ApplyResult } from '../lib/apply'
 import { cleanCnr, ECOURTS_URL, isCnr, parseEcourtsText, parseFetcherCsv, parseFetcherJson, type EcourtsCase } from '../lib/ecourts'
 import { previewCsv, type CsvPreview } from '../lib/csvImport'
@@ -8,13 +9,13 @@ import { copy } from '../lib/share'
 import { useT } from '../lib/prefs'
 import { Field, go, Header, query, toast } from '../ui'
 
-type Tab = 'paste' | 'mac' | 'cnrs' | 'csv'
+type Tab = 'order' | 'paste' | 'mac' | 'cnrs' | 'csv'
 
 export default function Import() {
   const t = useT()
   const matterId = query('matter')
   const [target, setTarget] = useState<Matter>()
-  const [tab, setTab] = useState<Tab>('paste')
+  const [tab, setTab] = useState<Tab>((query('tab') as Tab) || (matterId ? 'paste' : 'order'))
   const [results, setResults] = useState<ApplyResult[]>([])
 
   useEffect(() => {
@@ -23,7 +24,7 @@ export default function Import() {
 
   return (
     <>
-      <Header title={target ? t('Update from eCourts') : t('Import')} onBack />
+      <Header title={target ? (tab === 'order' ? 'Add court order' : t('Update from eCourts')) : t('Import')} onBack />
       <main>
         {target && (
           <div className="card soft">
@@ -35,6 +36,7 @@ export default function Import() {
           <div className="chips">
             {(
               [
+                ['order', 'Court order (PDF)'],
                 ['paste', 'Paste from eCourts'],
                 ['mac', 'From Mac fetcher'],
                 ['cnrs', 'Add many CNRs'],
@@ -47,7 +49,8 @@ export default function Import() {
             ))}
           </div>
         )}
-        {(target || tab === 'paste') && <PasteTab target={target} onDone={setResults} />}
+        {tab === 'order' && <OrderTab target={target} />}
+        {tab !== 'order' && (target || tab === 'paste') && <PasteTab target={target} onDone={setResults} />}
         {!target && tab === 'mac' && <MacTab onDone={setResults} />}
         {!target && tab === 'cnrs' && <CnrTab />}
         {!target && tab === 'csv' && <CsvTab />}
@@ -260,6 +263,191 @@ function CsvTab() {
           </ul>
           <button className="btn primary" disabled={!pv.matters.length} onClick={save}>
             Import {pv.matters.length} matters
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Add or update a matter from a court's daily order: PDF from the court website, or its text. */
+function OrderTab({ target }: { target?: Matter }) {
+  const [busy, setBusy] = useState(false)
+  const [text, setText] = useState('')
+  const [o, setO] = useState<CourtOrder>()
+  const [f, setF] = useState<Record<string, string>>({})
+  const set = (k: string) => (e: { target: { value: string } }) => setF(p => ({ ...p, [k]: e.target.value }))
+
+  const read = async (raw: string) => {
+    const p = parseOrder(raw)
+    if (!p.caseNo && !p.title && !p.dates.length) {
+      setO(undefined)
+      return toast("Couldn't read a case number, parties or dates from this order.")
+    }
+    const next = p.dates[0]
+    // Find the matter this order belongs to: the one we came from, else same case type + number.
+    const existing =
+      target ||
+      (await db.matters.toArray()).find(
+        m => !m.deleted && p.caseNo && m.caseNo?.replace(/\s+/g, '') === p.caseNo && (!m.caseType || !p.caseType || m.caseType.toUpperCase() === p.caseType)
+      )
+    setO(p)
+    setF({
+      id: existing?.id || '',
+      title: existing?.title || p.title || [p.caseType, p.caseNo].filter(Boolean).join(' '),
+      caseType: existing?.caseType || p.caseType || '',
+      caseNo: existing?.caseNo || p.caseNo || '',
+      court: existing?.court || p.court || '',
+      judge: existing?.judge || p.judge || '',
+      client: existing?.client || '',
+      side: existing?.side || 'respondent',
+      date: p.orderDate || '',
+      outcome: orderSummary(p),
+      nextDate: next?.date || '',
+      stage: next?.purpose === 'Before court' ? existing?.stage || '' : next?.purpose || ''
+    })
+  }
+
+  const onFile = async (file?: File) => {
+    if (!file) return
+    setBusy(true)
+    try {
+      const raw = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf') ? await pdfText(file) : await file.text()
+      setText(raw)
+      await read(raw)
+    } catch {
+      toast("Couldn't open that file. If it is a scanned image, paste the order's text instead.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const save = async () => {
+    if (!o) return
+    if (!f.title.trim()) return toast('Give the matter a name.')
+    const later = o.dates.filter(d => d.date !== f.nextDate)
+    const notes = [
+      o.policeStation && `PS: ${o.policeStation}`,
+      ...later.map(d => `${d.purpose} on ${fmt(d.date)}: ${d.text}`)
+    ].filter(Boolean) as string[]
+    const old = f.id ? await db.matters.get(f.id) : undefined
+    const mergedNotes = [old?.notes, ...notes.filter(n => !old?.notes?.includes(n))].filter(Boolean).join('\n')
+    const matter = await saveMatter({
+      ...old,
+      id: f.id || undefined,
+      title: f.title.trim(),
+      caseType: f.caseType || undefined,
+      caseNo: f.caseNo || undefined,
+      court: f.court || undefined,
+      judge: f.judge || undefined,
+      client: f.client.trim() || undefined,
+      side: f.side as Matter['side'],
+      notes: mergedNotes || undefined,
+      status: old?.status || 'active'
+    } as Matter)
+    if (f.date) {
+      const dup = (await db.hearings.where('matterId').equals(matter.id).toArray()).find(h => !h.deleted && h.date === f.date)
+      if (dup) await saveMatter({ ...matter, nextDate: f.nextDate || matter.nextDate, stage: f.stage || matter.stage })
+      else await recordHearing(matter, { date: f.date, outcome: f.outcome, nextDate: f.nextDate || undefined, stage: f.stage || undefined })
+    } else if (f.nextDate) {
+      await saveMatter({ ...matter, nextDate: f.nextDate, stage: f.stage || matter.stage })
+    }
+    toast(old ? 'Matter updated from the order' : 'Matter added from the order')
+    location.replace('#/matter/' + matter.id)
+  }
+
+  return (
+    <div className="form">
+      <p>
+        Choose the order PDF (from the court website or eCourts → Orders), or paste its text. The app reads the case number, parties, court, the date and the next
+        dates, and adds the hearing to the matter.
+      </p>
+      <label className="btn primary file-btn">
+        {busy ? 'Reading…' : 'Choose order PDF'}
+        <input type="file" accept="application/pdf,.pdf,.txt" onChange={e => onFile(e.target.files?.[0])} hidden />
+      </label>
+      {!o && (
+        <Field label="…or paste the order text">
+          <textarea
+            rows={5}
+            value={text}
+            onChange={e => setText(e.target.value)}
+            onBlur={() => text.trim().length > 40 && read(text)}
+            placeholder={'CC NI ACT 1234/2022\nA Vs. B\n21.11.2026\nPresent: …'}
+          />
+        </Field>
+      )}
+      {!o && text.trim().length > 40 && (
+        <button className="btn" onClick={() => read(text)}>
+          Read this order
+        </button>
+      )}
+      {o && (
+        <div className="card soft form">
+          <b>{f.id ? 'Adds this hearing to your existing matter' : 'New matter from this order'}</b>
+          <Field label="Matter name">
+            <input value={f.title} onChange={set('title')} />
+          </Field>
+          <div className="two">
+            <Field label="Case type">
+              <input value={f.caseType} onChange={set('caseType')} />
+            </Field>
+            <Field label="Case no. / year">
+              <input value={f.caseNo} onChange={set('caseNo')} />
+            </Field>
+          </div>
+          <Field label="Court">
+            <input value={f.court} onChange={set('court')} />
+          </Field>
+          <div className="two">
+            <Field label="Judge">
+              <input value={f.judge} onChange={set('judge')} />
+            </Field>
+            <Field label="Client">
+              <input value={f.client} onChange={set('client')} placeholder={f.side === 'respondent' ? o.respondent : o.petitioner} />
+            </Field>
+          </div>
+          <Field label="We appear for">
+            <select value={f.side} onChange={set('side')}>
+              <option value="petitioner">Petitioner / complainant{o.petitioner ? ` (${o.petitioner})` : ''}</option>
+              <option value="respondent">Respondent / accused{o.respondent ? ` (${o.respondent})` : ''}</option>
+              <option value="other">Other</option>
+            </select>
+          </Field>
+          <Field label="Hearing date (date of the order)">
+            <input type="date" value={f.date} onChange={set('date')} />
+          </Field>
+          <Field label="What happened" hint="Taken from the order. Edit it as you like.">
+            <textarea rows={5} value={f.outcome} onChange={set('outcome')} />
+          </Field>
+          {o.dates.length > 1 && (
+            <div className="chips">
+              {o.dates.map(d => (
+                <button
+                  key={d.date}
+                  type="button"
+                  className={'chip' + (f.nextDate === d.date ? ' on' : '')}
+                  onClick={() => setF(p => ({ ...p, nextDate: d.date, stage: d.purpose === 'Before court' ? '' : d.purpose }))}
+                >
+                  {d.purpose} · {fmt(d.date)}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="two">
+            <Field label="Next date">
+              <input type="date" value={f.nextDate} onChange={set('nextDate')} />
+            </Field>
+            <Field label="Next date is for">
+              <input value={f.stage} onChange={set('stage')} placeholder="e.g. Mediation, Evidence" />
+            </Field>
+          </div>
+          {o.dates.length > 1 && <p className="hint">The other date is saved in the matter's notes.</p>}
+          <button className="btn primary" onClick={save}>
+            {f.id ? 'Update matter' : 'Add matter'}
+          </button>
+          <button className="btn ghost" onClick={() => (setO(undefined), setText(''))}>
+            Start again
           </button>
         </div>
       )}

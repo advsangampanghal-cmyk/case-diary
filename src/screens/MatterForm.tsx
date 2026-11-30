@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react'
 import { db, saveMatter, type Matter } from '../lib/db'
 import { cleanCnr, isCnr } from '../lib/ecourts'
 import { useT } from '../lib/prefs'
-import { back, Chips, Field, go, Header, STAGES, toast } from '../ui'
+import { back, Chips, Field, go, Header, query, STAGES, toast } from '../ui'
 
 export default function MatterForm({ id }: { id?: string }) {
   const t = useT()
-  const [m, setM] = useState<Partial<Matter>>({ status: 'active', side: 'petitioner' })
+  const [m, setM] = useState<Partial<Matter>>(() => ({ status: 'active', side: 'petitioner', client: query('client') || undefined }))
   const [more, setMore] = useState(false)
   useEffect(() => {
     if (id) db.matters.get(id).then(x => x && (setM(x), setMore(true)))
