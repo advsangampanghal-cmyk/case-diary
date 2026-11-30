@@ -17,6 +17,8 @@ export interface EcourtsCase {
   decisionDate?: string
   stage?: string
   judge?: string
+  court?: string
+  lastDate?: string
   petitioner?: string
   respondent?: string
   disposed: boolean
@@ -218,4 +220,54 @@ export function titleFromParties(pet?: string, res?: string): string | undefined
   const r = first(res)
   if (p && r) return `${p} v. ${r}`
   return p || r
+}
+
+/** "AMAN KUMAR" → "Aman Kumar"; in mixed text only long all-capital words ("DEEPAK alias Manji"). Short ones like HUF stay. */
+export const nameCase = (s?: string) => {
+  if (!s) return s
+  const all = s === s.toUpperCase()
+  return s
+    .replace(/\p{L}+/gu, w => (w === w.toUpperCase() && (all || w.length > 3) ? w[0] + w.slice(1).toLowerCase() : w))
+    .replace(/\bM\/S\b/gi, 'M/s')
+}
+
+const masked = (s?: string) => !s || /^x+$/i.test(s.trim())
+
+/**
+ * Parse the "My Cases" list exported from the eCourts Services app (myCases.txt):
+ * a JSON array of cases, each a JSON object or a JSON string, with cino, type_name, reg_no, ...
+ */
+export function parseMyCases(text: string): EcourtsCase[] | undefined {
+  let arr: unknown
+  try {
+    arr = JSON.parse(text.trim()) // trim() also drops a byte-order mark
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(arr)) return undefined
+  const rows = arr.map(x => (typeof x === 'string' ? (() => { try { return JSON.parse(x) } catch { return undefined } })() : x)).filter(r => r && typeof r === 'object' && r.cino)
+  if (!rows.length) return undefined
+  const d = (v?: string) => (v && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : undefined)
+  return rows.map((r: Record<string, any>) => {
+    const pet = masked(r.petparty_name) ? undefined : nameCase(String(r.petparty_name).trim())
+    const res = masked(r.resparty_name) ? undefined : nameCase(String(r.resparty_name).trim())
+    const fields: Record<string, string> = {}
+    for (const [k, v] of Object.entries(r)) if (v !== null && v !== '' && typeof v !== 'object') fields[k] = String(v)
+    const decided = d(r.date_of_decision)
+    return {
+      cnr: cleanCnr(r.cino),
+      caseType: r.type_name?.trim() || undefined,
+      caseNo: r.reg_no && Number(r.reg_no) ? `${Number(r.reg_no)}/${r.reg_year}` : undefined,
+      filingNo: r.fil_no && Number(r.fil_no) ? `${Number(r.fil_no)}/${r.fil_year}` : undefined,
+      nextDate: decided ? undefined : d(r.date_next_list),
+      lastDate: d(r.date_last_list),
+      decisionDate: decided,
+      court: r.establishment_name?.trim() || undefined,
+      petitioner: pet,
+      respondent: res,
+      disposed: !!decided,
+      history: [],
+      fields
+    }
+  })
 }
